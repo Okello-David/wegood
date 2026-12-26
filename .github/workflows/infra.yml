@@ -1,0 +1,105 @@
+# Terraform for infra/ (AWS: Lambda, EventBridge Scheduler, SSM, CloudWatch, SNS).
+#
+#   Pull request -> fmt check, validate, plan (posted as a PR comment)
+#   Merge to main -> plan + apply
+#
+# AWS login uses OIDC: GitHub hands the job a short-lived signed token, AWS
+# checks it came from THIS repo (and branch/environment) and returns
+# temporary credentials for one role. No AWS keys are stored in GitHub.
+#
+# Repository VARIABLES (Settings -> Secrets and variables -> Actions ->
+# Variables), none of them secret:
+#   AWS_REGION, TF_STATE_BUCKET, AWS_PLAN_ROLE_ARN, AWS_APPLY_ROLE_ARN, ALARM_EMAIL
+name: infra
+
+on:
+  pull_request:
+    paths: ["infra/**", ".github/workflows/infra.yml"]
+  push:
+    branches: [main]
+    paths: ["infra/**", ".github/workflows/infra.yml"]
+
+# Never two Terraform runs at once (the state lock would also stop it).
+concurrency:
+  group: infra
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: infra
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  TF_VAR_alarm_email: ${{ vars.ALARM_EMAIL }}
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # lets the job ask GitHub for an OIDC token
+      pull-requests: write # to comment the plan
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+      - name: Format check
+        run: terraform fmt -check -recursive
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Init
+        run: terraform init -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" -backend-config="region=${{ vars.AWS_REGION }}"
+      - name: Validate
+        run: terraform validate
+      - name: Plan
+        id: plan
+        run: |
+          set -o pipefail
+          terraform plan -no-color -lock-timeout=120s | tee plan.txt
+      - name: Post the plan to the PR
+        if: always() && steps.plan.outcome != 'skipped'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require("fs");
+            let plan = fs.existsSync("infra/plan.txt") ? fs.readFileSync("infra/plan.txt", "utf8") : "(no plan output)";
+            const summary = plan.match(/(No changes\.|Plan: .*)/)?.[0] ?? "see the log";
+            if (plan.length > 60000) plan = "…" + plan.slice(-60000);
+            const body = `### Terraform plan: ${summary}\n<details><summary>Show plan</summary>\n\n\`\`\`\n${plan}\n\`\`\`\n</details>`;
+            await core.summary.addRaw(body).write();
+            await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+
+  apply:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The `production` environment only allows the main branch, and the AWS
+    # apply role only trusts tokens from this environment.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Init
+        run: terraform init -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" -backend-config="region=${{ vars.AWS_REGION }}"
+      - name: Plan
+        run: terraform plan -no-color -lock-timeout=120s -out=tfplan
+      - name: Apply
+        run: terraform apply -no-color -lock-timeout=120s tfplan

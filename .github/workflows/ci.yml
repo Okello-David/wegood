@@ -1,0 +1,98 @@
+# CI: runs on every push and pull request. Three jobs run in parallel:
+#   checks   - lint, type-check, unit tests, production build (fast, ~2 min)
+#   e2e      - a real local Supabase in Docker, the RLS tests, then Playwright
+#              smoke tests against a production build (~6 min)
+#   gitleaks - scans the whole git history for committed secrets
+# Branch protection on main requires all three (see README, "Branch protection").
+name: ci
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch cancels the older, still-running run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege for the automatic GITHUB_TOKEN: read the code, nothing else.
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - name: Build
+        run: npm run build
+        env:
+          # The build never calls Supabase; these only need to look valid.
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
+          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ci-placeholder
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+
+      - name: Start local Supabase (applies every migration)
+        # Only what the app and tests need. GitHub's runners have Docker.
+        run: npx supabase start -x studio,imgproxy,logflare,vector,supavisor,postgres-meta,storage-api,edge-runtime
+
+      - name: RLS tests (Phases 1-5)
+        run: |
+          for f in rls_isolation rls_room_features rls_push rls_smart rls_fun; do
+            echo "== $f"
+            docker exec -i supabase_db_wegood psql -U postgres -v ON_ERROR_STOP=1 < supabase/tests/$f.sql
+          done
+
+      - name: Point the app at the local Supabase
+        # These are the CLI's public demo keys, printed by `supabase status`.
+        run: |
+          eval "$(npx supabase status -o env)"
+          {
+            echo "NEXT_PUBLIC_SUPABASE_URL=$API_URL"
+            echo "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=$ANON_KEY"
+          } > .env.local
+
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e
+
+      - name: Keep the Playwright report when something fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # the action lists a PR's commits to scan them
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the full history, not just the latest commit
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

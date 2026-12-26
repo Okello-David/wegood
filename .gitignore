@@ -42,3 +42,19 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# playwright
+/test-results/
+/playwright-report/
+/blob-report/
+
+# terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+infra/.build/
+# Hold your email / bucket name: never committed.
+*.tfvars
+!*.tfvars.example
+backend.hcl
